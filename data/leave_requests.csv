@@ -1,0 +1,16 @@
+request_id,employee_id,employee_name,department,leave_type,start_date,end_date,days,status
+LR-1001,E1001,Asha,HR,Annual,2026-01-05,2026-01-09,5,Approved
+LR-1002,E1002,Vikram,Finance,sick,2026-01-12,2026-01-13,2,approved
+LR-1003,E1003, Ravi ,IT,Annual,2026-02-02,2026-02-06,5,Pending
+LR-1004,E1004,Meena,it,Paternity,2026-02-10,2026-02-23,10,Approved
+LR-1005,,Unknown,HR,Annual,2026-02-15,2026-02-16,2,Approved
+LR-1006,E1001,Asha,HR,Sick,2026-03-03,2026-03-03,1,Rejected
+LR-1002,E1002,Vikram,Finance,sick,2026-01-12,2026-01-13,2,approved
+LR-1007,E1005,Karthik,Operations,Annual,2026-03-20,2026-03-18,3,Approved
+LR-1008,E1006,Divya,Finance,ANNUAL,2026-04-01,2026-04-03,3,approved
+LR-1009,E1003,Ravi,IT,Sick,not-a-date,2026-04-10,1,Approved
+LR-1010,E1007,Suresh,Operations,Maternity,2026-04-15,2026-10-14,130,Approved
+LR-1011,E1002,Vikram,Finance,Annual,2026-05-04,2026-05-08,5,Pending
+LR-1012,E1004,Meena,IT,Sick,2026-05-11,2026-05-12,-2,Approved
+LR-1013,E1006,Divya,finance,Sick,2026-06-01,2026-06-02,2,Approved
+LR-1014,E1001,Asha,HR,Annual,2026-07-13,2026-07-17,5,Approved

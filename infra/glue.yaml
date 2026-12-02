@@ -1,0 +1,127 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Glue ETL demo - raw leave-request CSV -> clean Parquet + Data Catalog, queried with Athena
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: glue-etl-demo
+  DatabaseName:
+    Type: String
+    Default: hr_analytics
+
+Resources:
+
+  # One bucket, separate prefixes: scripts/, raw/, curated/, rejected/, temp/, athena-results/
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # Role the Glue job and crawler run as
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole   # catalog, logs, metrics
+      Policies:
+        - PolicyName: data-bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "${DataBucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+
+  # Data Catalog database (metadata only: tables point at S3 data)
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Ref DatabaseName
+        Description: HR analytics tables (Glue ETL demo)
+
+  # Crawler: infers the schema of the RAW CSV and creates table raw_leave_requests
+  RawCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "${ProjectName}-raw-crawler"
+      Role: !GetAtt GlueRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      TablePrefix: raw_
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${DataBucket}/raw/leave_requests/"
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+
+  # The ETL job (Spark). 2 x G.1X workers, Glue 5.0 (Spark 3.5, Python 3.11)
+  LeaveEtlJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-leave-requests"
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: '5.0'
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 15                       # minutes
+      MaxRetries: 0
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub "s3://${DataBucket}/scripts/leave_etl.py"
+      DefaultArguments:
+        --SOURCE_PATH: !Sub "s3://${DataBucket}/raw/leave_requests/"
+        --TARGET_PATH: !Sub "s3://${DataBucket}/curated/leave_requests/"
+        --REJECTED_PATH: !Sub "s3://${DataBucket}/rejected/leave_requests/"
+        --DATABASE: !Ref DatabaseName
+        --TABLE: leave_requests
+        --TempDir: !Sub "s3://${DataBucket}/temp/"
+        --job-language: python
+        --job-bookmark-option: job-bookmark-disable
+        --enable-metrics: 'true'
+        --enable-continuous-cloudwatch-log: 'true'
+        --enable-glue-datacatalog: 'true'
+
+  # Athena workgroup with its query-result location
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Ref ProjectName
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${DataBucket}/athena-results/"
+
+Outputs:
+  BucketName:
+    Value: !Ref DataBucket
+  JobName:
+    Value: !Ref LeaveEtlJob
+  CrawlerName:
+    Value: !Ref RawCrawler
+  DatabaseName:
+    Value: !Ref DatabaseName
+  WorkGroup:
+    Value: !Ref AthenaWorkGroup

@@ -1,0 +1,124 @@
+# Deploys the Glue ETL demo and runs it end to end:
+#   unit tests -> CloudFormation -> upload script + CSV -> crawler -> Glue job -> Athena query
+# Repo secrets needed: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+
+name: Deploy and run Glue ETL
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glue-etl-demo
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: glue-etl-demo
+
+jobs:
+  deploy-and-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-java@v5           # PySpark needs Java for the local unit tests
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Unit-test the transform (local PySpark)
+        run: |
+          pip install --quiet pyspark==3.5.3 pytest
+          python -m pytest tests -q
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy CloudFormation stack
+        run: |
+          aws cloudformation deploy --stack-name "$STACK_NAME" --template-file infra/glue.yaml \
+            --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset --tags Project=glue-etl-demo
+          out() { aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+                    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          echo "BUCKET=$(out BucketName)"    >> "$GITHUB_ENV"
+          echo "JOB=$(out JobName)"          >> "$GITHUB_ENV"
+          echo "CRAWLER=$(out CrawlerName)"  >> "$GITHUB_ENV"
+          echo "DB=$(out DatabaseName)"      >> "$GITHUB_ENV"
+          echo "WG=$(out WorkGroup)"         >> "$GITHUB_ENV"
+
+      - name: Upload the job script and the raw CSV
+        run: |
+          aws s3 cp glue/leave_etl.py "s3://$BUCKET/scripts/leave_etl.py"
+          aws s3 cp data/leave_requests.csv "s3://$BUCKET/raw/leave_requests/leave_requests.csv"
+
+      - name: Run the crawler on the raw data (schema inference)
+        run: |
+          aws glue start-crawler --name "$CRAWLER" || true      # already running is fine
+          for i in $(seq 1 40); do
+            STATE=$(aws glue get-crawler --name "$CRAWLER" --query Crawler.State --output text)
+            [ "$STATE" = "READY" ] && [ $i -gt 1 ] && break
+            sleep 15
+          done
+          echo "Crawler last status: $(aws glue get-crawler --name "$CRAWLER" --query Crawler.LastCrawl.Status --output text)"
+          echo "Schema the crawler inferred for raw_leave_requests:"
+          aws glue get-table --database-name "$DB" --name raw_leave_requests \
+            --query "Table.StorageDescriptor.Columns[].[Name,Type]" --output table
+
+      - name: Run the Glue ETL job and wait
+        run: |
+          RUN_ID=$(aws glue start-job-run --job-name "$JOB" --query JobRunId --output text)
+          echo "Job run: $RUN_ID"
+          while true; do
+            STATE=$(aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" --query JobRun.JobRunState --output text)
+            echo "  state: $STATE"
+            case "$STATE" in
+              SUCCEEDED) break ;;
+              FAILED|ERROR|TIMEOUT|STOPPED)
+                aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" --query JobRun.ErrorMessage --output text
+                exit 1 ;;
+            esac
+            sleep 20
+          done
+          aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" \
+            --query "JobRun.{seconds:ExecutionTime,dpu_seconds:DPUSeconds}" --output table || true
+
+      - name: Query the curated table with Athena
+        run: |
+          athena() {
+            QID=$(aws athena start-query-execution --work-group "$WG" --query-string "$1" \
+                    --query QueryExecutionId --output text)
+            while true; do
+              S=$(aws athena get-query-execution --query-execution-id "$QID" --query QueryExecution.Status.State --output text)
+              [ "$S" = "SUCCEEDED" ] && break
+              if [ "$S" = "FAILED" ] || [ "$S" = "CANCELLED" ]; then
+                aws athena get-query-execution --query-execution-id "$QID" --query QueryExecution.Status.StateChangeReason --output text
+                exit 1
+              fi
+              sleep 2
+            done
+            aws athena get-query-results --query-execution-id "$QID" \
+              | jq -r '.ResultSet.Rows[] | [.Data[].VarCharValue] | @tsv' | column -t -s $'\t'
+          }
+          echo "== Leave by department and type =="
+          athena "SELECT department, leave_type, COUNT(*) AS requests, SUM(days) AS total_days FROM $DB.leave_requests GROUP BY department, leave_type ORDER BY department, leave_type"
+          echo
+          echo "== Partitions =="
+          athena "SELECT year, month, COUNT(*) AS rows FROM $DB.leave_requests GROUP BY year, month ORDER BY year, month"
+
+      - name: Show the rejected rows
+        run: |
+          KEY=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix rejected/leave_requests/ \
+                  --query "Contents[?ends_with(Key, '.csv')].Key | [0]" --output text)
+          aws s3 cp "s3://$BUCKET/$KEY" - | column -t -s,
